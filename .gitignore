@@ -20,3 +20,11 @@ ENV/
 .docker/
 .DS_Store
 Thumbs.db
+.venv/
+.env
+data/
+models/
+flows.txt
+.pytest_cache/
+.ruff_cache/
+state/

@@ -1,0 +1,30 @@
+.stApp {background:#0e1925;color:#e3edf6;color-scheme:dark;--border-color:#314658}
+.stApp :is([data-testid="stForm"],[data-testid="stVerticalBlockBorderWrapper"],.nta-card,[data-testid="stTable"] table,[data-testid="stExpander"] details,[data-testid="stFileUploaderDropzone"]){
+    background:#152535;border-color:#304658;color:#e3edf6}
+.stApp [data-testid="stVerticalBlock"]{border-color:#304658}
+.stApp [data-testid="stTable"] thead tr th,.stApp .nta-track {background:#233849;color:#b5c8da}
+.stApp [data-testid="stTable"] :is(td,th){border-color:#304658;color:#dfebf6}
+.stApp :is(.nta-heading, label, [data-testid="stWidgetLabel"] p, [role="tab"],summary p){color:#e3edf6}
+.stApp :is(.nta-card small,[data-testid="stCaptionContainer"] p,[data-testid="stFileUploaderDropzoneInstructions"] small){color:#b4c6d9}
+.stApp :is(.nta-caption,[role="tab"][aria-selected="true"]){color:#70e1cb}
+.stApp .nta-status,.stApp .nta-note{color:#b1f5e7;background:#143833}
+.stApp .nta-status b,.stApp [data-baseweb="tab-highlight"]{background:#52d2bc}
+.stApp .nta-mark{background:#16505c}
+.stApp :is([data-baseweb="base-input"],[data-baseweb="input"],input,[data-baseweb="select"]>div,[data-testid="stNumberInputContainer"],button[kind="secondary"],button[kind="secondaryFormSubmit"],[data-testid="stNumberInputContainer"] button){
+    background:#1b3042;color:#edf6ff;border-color:#405769;-webkit-text-fill-color:#edf6ff}
+.stApp :is([data-baseweb="select"] svg, [data-testid="stNumberInputContainer"] svg){fill:#e3edf6}
+.stApp :is(button[kind="secondary"],[data-testid="stNumberInputContainer"] button):hover{background:#23544f;border-color:#52d2bc}
+.stApp [data-baseweb="tab-border"]{background:#304658}
+.stApp [data-testid="stAlertContainer"]{background:#203447;color:#e3edf6}
+.stApp [data-testid="stCode"] pre{background:#192d3e;color:#cbe1ed}
+.stApp [data-testid="stMetricValue"] p,.stApp [role="tab"] p, .stApp [data-testid="stSelectbox"] [role="group"] button{color:#dbe7f3}
+.stApp [role="tab"][aria-selected="true"] p,.stApp [role="tab"]:hover p{color:#70e1cb}
+.stApp [role="tab"][aria-selected="true"] {border-color:#70e1cb}
+.stApp [data-testid="stSelectbox"] [role="group"],.stApp [data-testid="stSelectbox"] [role="group"] button,.stApp [data-testid="stTextInput"] [data-rac]:has(input){
+    background:#1b3042;border-color:#405769}
+.stApp [data-testid="stCaptionContainer"] p,.stApp [data-testid="stFileUploader"] :is(small,span,div){color:#afc4d6!important}
+.stApp button:disabled,.stApp button:disabled p {background:#162b3c;color:#8da7bd!important;-webkit-text-fill-color:#8da7bd!important;border-color:#314658}
+.stApp [data-testid="stAlertContainer"] p, .stApp [data-testid="stRadio"] label p{color:#dbe8f6}
+[role="listbox"] {background:#192d3e;color:#eff8ff}
+[role="option"] {background:#192d3e;color:#eff8ff}
+[role="option"]:is([data-focused],[data-selected],:hover){background:#26514f;color:#b1f5e7}

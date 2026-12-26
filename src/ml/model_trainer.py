@@ -1,158 +1,218 @@
-import os
-os.environ["POLARS_SKIP_CPU_CHECK"] = "1"
+"""Обучение KMeans и поиск по профилям сетевой активности."""
 
-import polars as pl
-import joblib
-import numpy as np
+import argparse
 from pathlib import Path
-from sklearn.preprocessing import StandardScaler
-from sklearn.cluster import KMeans
-from sklearn.neighbors import NearestNeighbors
-import logging
-import json
+from tempfile import NamedTemporaryFile
 
-logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
+import numpy as np
+import pandas as pd
+from sklearn.cluster import KMeans
+from sklearn.metrics.pairwise import euclidean_distances
+from sklearn.preprocessing import StandardScaler
+from threadpoolctl import threadpool_limits
+
+ROOT = Path(__file__).resolve().parents[2]
+MODEL_DIR = ROOT / "models"
+INDEX_FILE = "host_index_v1.parquet"
+FEATURES = [
+    "unique_dst_hosts",
+    "unique_dst_ports",
+    "total_bytes",
+    "total_packets",
+    "avg_duration",
+    "tcp_ratio",
+]
+
+
+TIME_FEATURES = ["active_hours", "active_days", "peak_share"]
+
+FEATURE_NAMES = (
+    "число адресатов",
+    "число портов назначения",
+    "объём данных",
+    "число пакетов",
+    "средняя длительность",
+    "доля TCP",
+    "часов с активностью",
+    "дней с активностью",
+    "доля потоков в пиковый час",
+)
+
+
+def feature_keys(table):
+    if any(key in table for key in TIME_FEATURES):
+        if not all(key in table for key in TIME_FEATURES):
+            raise ValueError("Временные признаки заполнены не полностью.")
+        return FEATURES + TIME_FEATURES
+    return FEATURES
+
+
+def transform(table):
+    keys = feature_keys(table)
+    ratios = [key in ("tcp_ratio", "peak_share") for key in keys]
+    x = table[keys].to_numpy(dtype=float, copy=True)
+    if not np.isfinite(x).all() or (x < 0).any() or (x[:, ratios] > 1).any():
+        raise ValueError("Некорректные признаки. Проверьте числа и доли.")
+    counts = np.logical_not(ratios)
+    x[:, counts] = np.log1p(x[:, counts])
+    return x
+
+
+def rank_scores(queries, candidates):
+    # Ровно единица для совпадающих профилей, 0,5 для отклонения RMS в одну сигму.
+    distances = euclidean_distances(queries, candidates)
+    distances[distances < 1e-6] = 0
+    return 1.0 / (1.0 + distances / np.sqrt(queries.shape[1]))
+
+
+def formatted(i, value):
+    if i in (5, 8):
+        return f"{value:.2%}"
+    if i == 4:
+        return f"{value:.3f} с"
+    return f"{int(value):,}".replace(",", " ")
+
+
+def explain(query, other, vector, neighbor):
+    """Показываем совпадения и главный источник расстояния, не приписывая роли."""
+    differences = np.abs(vector - neighbor)
+    comparison = []
+    for i, key in enumerate(feature_keys(query)):
+        comparison.append(
+            {
+                "name": FEATURE_NAMES[i],
+                "query": formatted(i, query[key]),
+                "neighbor": formatted(i, other[key]),
+                "gap": round(float(differences[i]), 5),
+            }
+        )
+    if not differences.any():
+        return (
+            "Все признаки совпадают. По этим данным хосты неразличимы.",
+            comparison,
+        )
+    closest = int(differences.argmin())
+    farthest = int(differences.argmax())
+    near, far = comparison[closest], comparison[farthest]
+    if differences[closest] == 0:
+        lead = f"Совпадает признак «{near['name']}» ({near['query']})."
+    else:
+        lead = f"Ближе всего признак «{near['name']}» ({near['query']} и {near['neighbor']})."
+    if np.ptp(differences) < 1e-10:
+        return (
+            "По всем признакам одинаковый разрыв после масштабирования.",
+            comparison,
+        )
+    share = differences[farthest] ** 2 / (differences @ differences)
+    reason = (
+        f"{lead} Наибольший разрыв по признаку «{far['name']}» "
+        f"({far['query']} и {far['neighbor']}). На него приходится {share:.0%} квадрата расстояния."
+    )
+    return reason, comparison
+
 
 class HostBehaviorModel:
-    def __init__(self, data_path: str, models_dir: str):
+    def __init__(
+        self, data_path=ROOT / "data" / "host_features.parquet", models_dir=MODEL_DIR
+    ):
         self.data_path = Path(data_path)
-        self.models_dir = Path(models_dir)
-        self.models_dir.mkdir(parents=True, exist_ok=True)
-        
-        self.scaler = StandardScaler()
-        self.kmeans = KMeans(n_clusters=6, random_state=42, n_init=10)
-        self.nn = NearestNeighbors(n_neighbors=6, metric='cosine')
-        
-        # признаки
-        self.feature_columns = [
-            'unique_dst_hosts', 'unique_dst_ports', 'total_bytes', 
-            'total_packets', 'avg_duration', 'tcp_ratio'
-        ]
-        
-        self.host_ids = None
-        self.reference_df = None
+        self.index_path = Path(models_dir) / INDEX_FILE
+
+    def _build(self, frame: pd.DataFrame, *, train: bool):
+        self.metadata = frame.attrs.get("nta", {})
+        self.features = feature_keys(frame)
+        columns = ["src_computer", *self.features]
+        if "flows_count" in frame:
+            columns.append("flows_count")
+        if not train:
+            columns.append("cluster")
+        missing = set(columns) - set(frame.columns)
+        if missing or frame.empty:
+            raise ValueError(
+                f"Пустая таблица или отсутствуют столбцы {sorted(missing)}"
+            )
+        frame = frame[columns].copy()
+        ids = frame["src_computer"].astype("string").str.strip().str.upper()
+        if ids.isna().any() or ids.isin(["", "?"]).any() or ids.duplicated().any():
+            raise ValueError("ID хостов должны быть заполнены и уникальны.")
+        frame["src_computer"] = ids
+        frame = frame.set_index("src_computer").sort_index()
+        frame[self.features] = frame[self.features].apply(pd.to_numeric, errors="raise")
+        scaled = StandardScaler().fit_transform(transform(frame))
+        if train:
+            k = min(6, len(np.unique(scaled, axis=0)))
+            with threadpool_limits(limits=1):
+                frame["cluster"] = KMeans(
+                    n_clusters=k, random_state=42, n_init=10
+                ).fit_predict(scaled)
+        elif not frame["cluster"].isin(range(6)).all():
+            raise ValueError("Некорректные номера кластеров.")
+
+        self.vectors = scaled
+        self.reference_df = frame
+        self.host_ids = frame.index.to_numpy()
+        return self
+
+    def fit(self, frame):
+        return self._build(frame, train=True)
 
     def train_and_save(self):
-        logging.info(f"Загрузка данных из {self.data_path}...")
-        df = pl.read_parquet(self.data_path)
-        
-        self.host_ids = df['src_computer'].to_numpy()
-        self.reference_df = df.to_pandas().set_index('src_computer')
-        
-        X = df.select(self.feature_columns).to_numpy()
-        
-        logging.info("Масштабирование признаков (StandardScaler)...")
-        X_scaled = self.scaler.fit_transform(X)
-        
-        logging.info("Обучение кластеризации (KMeans)...")
-        clusters = self.kmeans.fit_predict(X_scaled)
-        self.reference_df['cluster'] = clusters
-        
-        logging.info("Построение индекса ближайших соседей (NearestNeighbors)...")
-        self.nn.fit(X_scaled)
-        
-        logging.info("Сохранение артефактов модели...")
-        joblib.dump(self.scaler, self.models_dir / "scaler.pkl")
-        joblib.dump(self.kmeans, self.models_dir / "kmeans.pkl")
-        joblib.dump(self.nn, self.models_dir / "nn.pkl")
-        self.reference_df.to_pickle(self.models_dir / "host_reference.pkl")
-        
-        logging.info("Обучение завершено!")
-        self._print_cluster_summary()
+        self.fit(pd.read_parquet(self.data_path))
+        # Сохраняем единый снимок. Прерывание записи не портит рабочий индекс.
+        self.index_path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=self.index_path.parent, delete=False) as file:
+            temp = Path(file.name)
+        try:
+            self.reference_df.reset_index().to_parquet(temp, index=False)
+            temp.replace(self.index_path)
+        finally:
+            temp.unlink(missing_ok=True)
+        return self
 
-    def _print_cluster_summary(self):
-        print("\n Распределение хостов по кластерам:")
-        cluster_counts = self.reference_df['cluster'].value_counts().sort_index()
-        for cluster_id, count in cluster_counts.items():
-            print(f"Кластер {cluster_id}: {count} хостов")
-            
-        print("\nСредние характеристики кластеров:")
-        summary = self.reference_df.groupby('cluster')[self.feature_columns].mean()
-        summary['unique_dst_hosts'] = summary['unique_dst_hosts'].round(1)
-        summary['unique_dst_ports'] = summary['unique_dst_ports'].round(1)
-        summary['tcp_ratio'] = summary['tcp_ratio'].round(3)
-        print(summary)
+    def load_frame(self, frame):
+        return self._build(frame, train=False)
 
-    def _generate_explanation(self, query_data, host_data):
-        reasons = []
-        
-        # 1. Совпадение кластера
-        if host_data['cluster'] == query_data['cluster']:
-            reasons.append(f"Находятся в одном кластере ({int(query_data['cluster'])}).")
-        
-        # 2. Смысловая оценка масштаба узла
-        if query_data['unique_dst_hosts'] > 500 and host_data['unique_dst_hosts'] > 500:
-            reasons.append("Оба являются высоконагруженными инфраструктурными узлами (тысячи уникальных подключений).")
-        elif query_data['unique_dst_hosts'] < 20 and host_data['unique_dst_hosts'] < 20:
-            reasons.append("Оба являются типичными клиентскими рабочими станциями с ограниченным кругом общения.")
-        
-        # 3. Оценка портов
-        if query_data['unique_dst_ports'] > 10000 and host_data['unique_dst_ports'] > 10000:
-            reasons.append("Обслуживают огромное количество сетевых сервисов (>10 000 уникальных портов).")
-        elif abs(query_data['unique_dst_ports'] - host_data['unique_dst_ports']) <= 10:
-            reasons.append(f"Используют схожее количество уникальных портов ({int(query_data['unique_dst_ports'])} vs {int(host_data['unique_dst_ports'])}).")
-        
-        # 4. Оценка протоколов
-        if abs(query_data['tcp_ratio'] - host_data['tcp_ratio']) < 0.15:
-            reasons.append(f"Имеют схожую долю TCP-трафика (~{query_data['tcp_ratio']:.1%}).")
-        
-        # 5. Оценка длительности сессий
-        if abs(query_data['avg_duration'] - host_data['avg_duration']) < 5:
-            reasons.append(f"Схожая средняя длительность сетевых сессий (~{query_data['avg_duration']:.1f} сек).")
-            
-        if not reasons:
-            reasons.append("Демонстрируют схожие общие паттерны интенсивности трафика (байты/пакеты/длительность).")
-            
-        return " ".join(reasons)
+    def load(self):
+        return self.load_frame(pd.read_parquet(self.index_path))
 
     def find_similar_and_explain(self, query_host_id: str, top_k: int = 5):
-        if query_host_id not in self.reference_df.index:
-            return {"error": f"Хост {query_host_id} не найден в базе данных"}
-            
-        # получение признаков запрашиваемого хоста
-        query_features = self.reference_df.loc[[query_host_id]][self.feature_columns].to_numpy()
-        query_scaled = self.scaler.transform(query_features)
-        query_cluster = int(self.reference_df.loc[query_host_id, 'cluster'])
-        
-        # поиск соседей
-        distances, indices = self.nn.kneighbors(query_scaled)
-        
-        similar_indices = indices[0][1:top_k+1]
-        similar_distances = distances[0][1:top_k+1]
-        
-        similar_hosts = []
-        query_data = self.reference_df.loc[query_host_id]
-        
-        for idx, dist in zip(similar_indices, similar_distances):
-            host_id = self.host_ids[idx]
-            host_data = self.reference_df.iloc[idx]
-            
-            explanation = self._generate_explanation(query_data, host_data)
-                
-            similar_hosts.append({
-                "host_id": str(host_id),
-                "similarity_score": round(1.0 - dist, 3),
-                "cluster": int(host_data['cluster']),
-                "reason": explanation
-            })
-            
+        if not 1 <= top_k <= 50:
+            raise ValueError("Количество результатов должно быть от 1 до 50.")
+        host = query_host_id.strip().upper()
+        idx = self.reference_df.index.get_loc(host)
+        query = self.reference_df.iloc[idx]
+        scores = rank_scores(self.vectors[[idx]], self.vectors)[0]
+        scores[idx] = -np.inf
+        # До сортировки таблица уже упорядочена по ID.
+        order = np.argsort(-scores, kind="stable")[: min(top_k, len(scores) - 1)]
+        matches = []
+        for other_idx in order:
+            other = self.reference_df.iloc[other_idx]
+            reason, comparison = explain(
+                query, other, self.vectors[idx], self.vectors[other_idx]
+            )
+            matches.append(
+                {
+                    "host_id": str(self.host_ids[other_idx]),
+                    "similarity_score": round(float(scores[other_idx]), 6),
+                    "cluster": int(other.cluster),
+                    "reason": reason,
+                    "comparison": comparison,
+                }
+            )
         return {
-            "query_host": str(query_host_id),
-            "query_cluster": query_cluster,
-            "most_similar_hosts": similar_hosts
+            "query_host": host,
+            "query_cluster": int(query.cluster),
+            "most_similar_hosts": matches,
         }
 
+
 if __name__ == "__main__":
-    model = HostBehaviorModel(
-        data_path="data/host_features.parquet",
-        models_dir="models"
-    )
-    
-    model.train_and_save()
-    
-    # тест поиска на реальном хосте из нашего вывода (например, C14909 - специфичный клиент)
-    test_host = "C14909"
-    print(f"\nТестовый запрос для хоста: {test_host}")
-    result = model.find_similar_and_explain(test_host, top_k=4)
-    
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.parse_args()
+    try:
+        model = HostBehaviorModel().train_and_save()
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    print("Индекс сохранён в", model.index_path)
+    print(model.reference_df["cluster"].value_counts().sort_index())

@@ -1,0 +1,40 @@
+.stMainBlockContainer{max-width:1700px;padding-top:2.2rem;padding-inline:clamp(1rem, 4vw, 4rem);padding-bottom:3rem}
+[data-testid="stHeader"]{background:transparent;height:2rem}
+[data-testid="stToolbar"]{top:0}
+[data-testid="stForm"], [data-testid="stVerticalBlockBorderWrapper"],[data-testid="stVerticalBlock"]:has(>div >div >div .nta-heading)[class*="border"]{
+    background:#fff;border-radius:14px}
+[data-testid="stForm"]{padding:16px 21px 19px}
+[role="tab"] p{font-size:15px;font-weight:600}
+[role="tablist"]{gap:24px}
+div.stButton button,div.stFormSubmitButton button{font-weight:600}
+.nta-bar {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+     padding-bottom:4px}
+.nta-brand{display:flex;align-items:center;gap:12px}
+.nta-mark{display:flex;align-items:center;justify-content:center;gap:3px;width:45px;height:45px;background:#0B3345;
+    border-radius:14px}
+.nta-mark i{display:block;width:4px;height:13px;border-radius:4px;background:#92F5DC;transform:skewY(-18deg)}
+.nta-mark i:nth-child(2){height:24px}
+.nta-mark i:nth-child(3){height:17px}
+.nta-mark i:nth-child(4){height:8px}
+.nta-caption{font-size:11px;font-weight:700;letter-spacing:1.55px;color:#08776E}
+.nta-name{font-weight:730;font-size:clamp(21px,2.4vw,30px);letter-spacing:-.8px;line-height:1.2}
+.nta-status{display:flex;align-items:center;gap:9px;padding:7px 13px;
+     color:#09655F;background:#E3F4EF;border-radius:60px;font-size:13px;font-weight:600}
+.nta-status b{height:8px;width:8px;background:#06867A;border-radius:50%}
+.nta-metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
+.nta-card{padding:16px 21px;background:white;border-radius:14px;border:1px solid #DCE4E9}
+.nta-card small{display:block;color:#546B7C;font-size:14px}
+.nta-card strong{display:block;font-size:clamp(21px,2.2vw,29px);letter-spacing:-.8px;
+    margin-top:4px;line-height:1.25;font-variant-numeric:tabular-nums}
+.nta-heading{font-size:20px;font-weight:670;letter-spacing:-.4px;margin:6px 0}
+.nta-note{border-left:3px solid #178779;background:#EFF9F7;padding:12px 15px;
+    font-size:15px;line-height:1.5;border-radius:4px 10px 10px 4px;color:#175852}
+.nta-row{display:grid;grid-template-columns:26px 1fr 106px;gap:10px;
+    align-items:center;font-size:14px;margin:19px 0}
+.nta-track{height:12px;background:#EFF3F6;border-radius:5px;overflow:hidden}
+.nta-value{font-variant-numeric:tabular-nums;text-align:right;font-size:13px}
+[data-testid="stTable"] table {font-size:14px;background:white}
+[data-testid="stTable"] thead tr th{background:#F1F5F8}
+@media(max-width:780px){.nta-metrics{grid-template-columns:repeat(2,1fr);gap:9px}
+    .nta-card{padding:12px}.nta-name{font-size:20px}.nta-brand{gap:7px}
+    [role="tablist"]{gap:15px}[role="tab"] p{font-size:14px}}

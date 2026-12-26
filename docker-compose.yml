@@ -1,27 +1,48 @@
-version: '3.8'
+x-backend: &backend
+  build:
+    context: .
+    dockerfile: Dockerfile.api
 
 services:
   api:
-    build:
-      context: .
-      dockerfile: Dockerfile.api
-    container_name: nta_api
+    <<: *backend
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
-      - ./models:/app/models
-      - ./data:/app/data
+      - ./models:/app/models:ro
+      - ./state:/app/state
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     restart: unless-stopped
 
   web:
     build:
       context: .
       dockerfile: Dockerfile.web
-    container_name: nta_web
     ports:
-      - "8501:8501"
-    volumes:
-      - ./models:/app/models
+      - "127.0.0.1:8501:8501"
+    environment:
+      API_URL: http://api:8000
     depends_on:
-      - api
+      api:
+        condition: service_healthy
     restart: unless-stopped
+
+  lanl:
+    <<: *backend
+    profiles: ["training"]
+    volumes:
+      - ./data:/app/data
+      - ./models:/app/models
+    command: ["python", "-m", "src.prepare_lanl"]
+
+  prepare:
+    <<: *backend
+    profiles: ["training"]
+    volumes:
+      - ./data:/app/data
+      - ./models:/app/models
+    command: ["sh", "-c", "python -m src.data_processing.extractor && python -m src.ml.model_trainer"]

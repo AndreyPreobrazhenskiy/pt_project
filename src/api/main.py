@@ -1,185 +1,464 @@
-import os
-os.environ["POLARS_SKIP_CPU_CHECK"] = "1"
-
-import joblib
-import pandas as pd
-from pathlib import Path
-from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
-from typing import List, Optional
 import logging
+import sqlite3
+from contextlib import asynccontextmanager, contextmanager
+from copy import deepcopy
+from pathlib import Path
+from threading import Lock
+from time import perf_counter
+from typing import Literal
 
-logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+from scalar_fastapi import AgentScalarConfig, get_scalar_api_reference
+from starlette.concurrency import run_in_threadpool
 
-# ============ PYDANTIC МОДЕЛИ ============
+from src.api.datasets import MAX_UPLOAD, Snapshot, prepare_upload
+from src.api.storage import SearchEntry, Store
+from src.ml.analytics import Anomalies, Cloud, Overview, Profile, cloud
+from src.ml.model_trainer import MODEL_DIR, ROOT
+
+logger = logging.getLogger(__name__)
+
+
+class HostRequest(BaseModel):
+    model_config = ConfigDict(
+        str_strip_whitespace=True,
+    )
+
+    host_id: str = Field(
+        min_length=1,
+        max_length=128,
+        description="ID исходного компьютера без учёта регистра.",
+    )
+    top_k: int = Field(
+        default=5,
+        ge=1,
+        le=50,
+        strict=True,
+        description="Максимальное количество соседей в ответе.",
+    )
+
+
+class FeatureComparison(BaseModel):
+    name: str
+    query: str
+    neighbor: str
+    gap: float = Field(
+        description="Модуль разности признаков в единицах стандартного отклонения после преобразования."
+    )
+
 
 class SimilarHost(BaseModel):
     host_id: str
-    similarity_score: float
+    similarity_score: float = Field(
+        description="Сходство 1 / (1 + RMS) от 0 до 1. Единица соответствует совпадающим профилям."
+    )
     cluster: int
     reason: str
+    comparison: list[FeatureComparison]
+
 
 class PredictionResponse(BaseModel):
     query_host: str
     query_cluster: int
-    most_similar_hosts: List[SimilarHost]
+    most_similar_hosts: list[SimilarHost]
 
-class HostRequest(BaseModel):
-    host_id: str = Field(..., description="ID компьютера, например, 'C14909'")
 
-# ============ ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ ============
+class ServiceInfo(BaseModel):
+    message: str
+    docs: str
+    health: str
 
-model_instance = None
-reference_df: Optional[pd.DataFrame] = None
 
-# ============ LIFESPAN ============
+Source = Literal["demo", "trained", "custom"]
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Загрузка моделей в память при старте приложения"""
-    global model_instance, reference_df
-    
-    models_dir = Path("models")
-    logging.info("🚀 Загрузка ML-моделей в память...")
-    
-    try:
-        scaler = joblib.load(models_dir / "scaler.pkl")
-        kmeans = joblib.load(models_dir / "kmeans.pkl")
-        nn = joblib.load(models_dir / "nn.pkl")
-        reference_df = pd.read_pickle(models_dir / "host_reference.pkl")
-        
-        class InferenceModel:
-            def __init__(self, scaler, kmeans, nn, ref_df):
-                self.scaler = scaler
-                self.kmeans = kmeans
-                self.nn = nn
-                self.reference_df = ref_df
-                self.host_ids = ref_df.index.to_numpy()
-                self.feature_columns = [
-                    'unique_dst_hosts', 'unique_dst_ports', 'total_bytes', 
-                    'total_packets', 'avg_duration', 'tcp_ratio'
-                ]
 
-            def _generate_explanation(self, query_data, host_data):
-                """Улучшенная логика объяснения со смысловой оценкой роли узла"""
-                reasons = []
-                
-                # 1. Совпадение кластера
-                if host_data['cluster'] == query_data['cluster']:
-                    reasons.append(f"Находятся в одном кластере ({int(query_data['cluster'])}).")
-                
-                # 2. Смысловая оценка масштаба узла
-                if query_data['unique_dst_hosts'] > 500 and host_data['unique_dst_hosts'] > 500:
-                    reasons.append("Оба являются высоконагруженными инфраструктурными узлами (тысячи уникальных подключений).")
-                elif query_data['unique_dst_hosts'] < 20 and host_data['unique_dst_hosts'] < 20:
-                    reasons.append("Оба являются типичными клиентскими рабочими станциями с ограниченным кругом общения.")
-                
-                # 3. Оценка портов
-                if query_data['unique_dst_ports'] > 10000 and host_data['unique_dst_ports'] > 10000:
-                    reasons.append("Обслуживают огромное количество сетевых сервисов (>10 000 уникальных портов).")
-                elif abs(query_data['unique_dst_ports'] - host_data['unique_dst_ports']) <= 10:
-                    reasons.append(f"Используют схожее количество уникальных портов ({int(query_data['unique_dst_ports'])} vs {int(host_data['unique_dst_ports'])}).")
-                
-                # 4. Оценка протоколов
-                if abs(query_data['tcp_ratio'] - host_data['tcp_ratio']) < 0.15:
-                    reasons.append(f"Имеют схожую долю TCP-трафика (~{query_data['tcp_ratio']:.1%}).")
-                
-                # 5. Оценка длительности сессий
-                if abs(query_data['avg_duration'] - host_data['avg_duration']) < 5:
-                    reasons.append(f"Схожая средняя длительность сетевых сессий (~{query_data['avg_duration']:.1f} сек).")
-                    
-                if not reasons:
-                    reasons.append("Демонстрируют схожие общие паттерны интенсивности трафика (байты/пакеты/длительность).")
-                    
-                return " ".join(reasons)
+class Health(BaseModel):
+    status: Literal["ok"]
+    source: Source
 
-            def find_similar_and_explain(self, query_host_id: str, top_k: int = 5):
-                if query_host_id not in self.reference_df.index:
-                    raise ValueError(f"Хост {query_host_id} не найден")
-                    
-                query_features = self.reference_df.loc[[query_host_id]][self.feature_columns].to_numpy()
-                query_scaled = self.scaler.transform(query_features)
-                query_cluster = int(self.reference_df.loc[query_host_id, 'cluster'])
-                
-                distances, indices = self.nn.kneighbors(query_scaled)
-                similar_indices = indices[0][1:top_k+1]
-                similar_distances = distances[0][1:top_k+1]
-                
-                similar_hosts = []
-                query_data = self.reference_df.loc[query_host_id]
-                
-                for idx, dist in zip(similar_indices, similar_distances):
-                    host_id = self.host_ids[idx]
-                    host_data = self.reference_df.iloc[idx]
-                    
-                    explanation = self._generate_explanation(query_data, host_data)
-                        
-                    similar_hosts.append(SimilarHost(
-                        host_id=str(host_id),
-                        similarity_score=round(1.0 - dist, 3),
-                        cluster=int(host_data['cluster']),
-                        reason=explanation
-                    ))
-                    
-                return {
-                    "query_host": str(query_host_id),
-                    "query_cluster": query_cluster,
-                    "most_similar_hosts": similar_hosts
-                }
 
-        model_instance = InferenceModel(scaler, kmeans, nn, reference_df)
-        logging.info("✅ Модели успешно загружены!")
-        
-    except Exception as e:
-        logging.error(f"❌ Ошибка загрузки моделей: {e}")
-        raise
-        
-    yield
-    
-    logging.info("🛑 Завершение работы приложения, очистка памяти...")
-    model_instance = None
-    reference_df = None
+class ClusterStats(BaseModel):
+    total_hosts: int
+    num_clusters: int
+    cluster_distribution: dict[str, int]
+    example_host: str = Field(description="ID из текущей выборки для проверки поиска.")
+    source: Source
+    dataset_id: str
+    feature_count: int
 
-# ============ FASTAPI ПРИЛОЖЕНИЕ ============
 
-app = FastAPI(
-    title="NTA Host Similarity Service",
-    description="Сервис для поиска похожих узлов корпоративной сети по сетевому поведению",
-    version="1.0.0",
-    lifespan=lifespan
-)
+class ApiError(BaseModel):
+    detail: str
 
-@app.get("/")
-async def root():
-    return {"message": "NTA Similarity Service is running. Check /docs for API documentation."}
 
-@app.post("/api/v1/find_similar", response_model=PredictionResponse)
-async def find_similar(request: HostRequest):
-    """
-    Поиск наиболее похожих узлов для заданного компьютера.
-    """
-    if model_instance is None:
-        raise HTTPException(status_code=503, detail="Модели еще не загружены или произошла ошибка при загрузке")
-        
-    try:
-        result = model_instance.find_similar_and_explain(request.host_id, top_k=5)
-        return PredictionResponse(**result)
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except Exception as e:
-        logging.error(f"Ошибка при обработке запроса: {e}")
-        raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера")
+UNAVAILABLE = {503: {"description": "Индекс недоступен", "model": ApiError}}
+MISSING = {
+    404: {"description": "Хост отсутствует в выборке", "model": ApiError},
+    **UNAVAILABLE,
+}
+PREFIX = "/api/v1"
 
-@app.get("/api/v1/stats")
-async def get_stats():
-    """Получить статистику по кластерам (для Web UI и аналитики)"""
-    if reference_df is None:
-        raise HTTPException(status_code=503, detail="Модели не загружены")
-    
-    cluster_counts = reference_df['cluster'].value_counts().sort_index().to_dict()
-    return {
-        "total_hosts": len(reference_df),
-        "num_clusters": len(cluster_counts),
-        "cluster_distribution": {str(k): int(v) for k, v in cluster_counts.items()}
+
+def document(schema, snapshot):
+    """Примеры принадлежат именно той версии индекса, которую видит клиент."""
+    spec = deepcopy(schema)
+    host = snapshot.stats["example_host"]
+    query = {
+        "host_id": host,
+        "top_k": min(5, max(1, snapshot.stats["total_hosts"] - 1)),
     }
+    paths = spec["paths"]
+    spec["info"]["description"] += (
+        f" Активный набор содержит {snapshot.stats['total_hosts']} хостов. Пример ID: `{host}`."
+    )
+    req = spec["components"]["schemas"]["HostRequest"]
+    req["examples"] = [query]
+    req["properties"]["host_id"]["examples"] = [host]
+    paths[PREFIX + "/find_similar"]["post"]["requestBody"]["content"][
+        "application/json"
+    ]["example"] = query
+    paths[PREFIX + "/hosts/{host_id}"]["get"]["parameters"][0]["example"] = host
+    examples = {
+        "/health": {"status": "ok", "source": snapshot.stats["source"]},
+        PREFIX + "/stats": snapshot.stats,
+        PREFIX + "/analytics": snapshot.summary.model_dump(),
+        PREFIX + "/points": cloud(snapshot.model, None, 2).model_dump(),
+        PREFIX + "/find_similar": snapshot.model.find_similar_and_explain(host, 1),
+        PREFIX + "/hosts/{host_id}": snapshot.diagnostics.profile(
+            host, snapshot.summary
+        ).model_dump(),
+        PREFIX + "/anomalies": snapshot.diagnostics.anomalies(
+            2, True, None
+        ).model_dump(),
+    }
+    for path, result in examples.items():
+        method = "post" if path.endswith("find_similar") else "get"
+        paths[path][method]["responses"]["200"]["content"]["application/json"][
+            "example"
+        ] = result
+    return spec
+
+
+def create_app(models_dir: Path = MODEL_DIR, state_dir: Path | None = None) -> FastAPI:
+    directory = state_dir or (
+        ROOT / "state" if models_dir == MODEL_DIR else models_dir / ".state"
+    )
+    changing = Lock()
+
+    @contextmanager
+    def update_dataset():
+        if not changing.acquire(blocking=False):
+            raise HTTPException(409, "Набор уже обновляется. Повторите позже.")
+        try:
+            yield
+        finally:
+            changing.release()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        state = app.state
+        state.current = None
+        state.default = None
+        state.custom = None
+        try:
+            state.store = Store(directory / "nta.sqlite3")
+            state.default = Snapshot.default(models_dir)
+            state.current = state.default
+            active, data = state.store.custom()
+            if data is not None:
+                state.custom = Snapshot.restore(data)
+                if active:
+                    state.current = state.custom
+        except Exception:
+            logger.exception("Ошибка чтения индекса или локального состояния")
+            if state.current is not None:
+                state.store.select(False)
+        yield
+        state.current = state.custom = state.default = None
+
+    app = FastAPI(
+        title="NTA Host Similarity Service",
+        version="2.0.0",
+        description="Поиск и сравнение профилей сетевой активности. После смены данных обновите страницу документации.",
+        openapi_tags=[
+            {"name": name} for name in ("Хосты", "История", "Данные", "Сервис")
+        ],
+        docs_url=None,
+        lifespan=lifespan,
+    )
+    original_schema = app.openapi
+
+    def current_schema():
+        current = getattr(app.state, "current", None)
+        if current is None:
+            return original_schema()
+        if not hasattr(current, "schema"):
+            current.schema = document(original_schema(), current)
+        return current.schema
+
+    app.openapi = current_schema
+
+    @app.middleware("http")
+    async def log_request(request: Request, call_next):
+        start = perf_counter()
+        response = await call_next(request)
+        if request.url.path == app.openapi_url:
+            response.headers["Cache-Control"] = "no-store"
+        route = getattr(
+            request.scope.get("route"),
+            "path",
+            app.openapi_url if request.url.path == app.openapi_url else "unknown",
+        )
+        logging.getLogger("uvicorn.error").log(
+            logging.WARNING if response.status_code >= 400 else logging.INFO,
+            "%s %s %d %.1f ms",
+            request.method,
+            route,
+            response.status_code,
+            (perf_counter() - start) * 1000,
+        )
+        return response
+
+    @app.exception_handler(sqlite3.Error)
+    async def storage_error(request, error):
+        logger.exception("Ошибка SQLite")
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": "Хранилище недоступно. Проверьте права на каталог state и место на диске."
+            },
+        )
+
+    @app.exception_handler(Exception)
+    async def unexpected(request, error):
+        logger.exception("Не удалось выполнить запрос")
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Ошибка обработки запроса. Подробности в журнале API."},
+        )
+
+    def ready() -> Snapshot:
+        current = app.state.current
+        if current is None:
+            raise HTTPException(
+                503, "Не удалось открыть индекс или базу данных. Проверьте журнал API."
+            )
+        return current
+
+    def lookup(host):
+        snapshot = ready()
+        host = host.strip().upper()
+        if host not in snapshot.model.reference_df.index:
+            raise HTTPException(404, "Хост не найден в выбранном наборе.")
+        return snapshot, host
+
+    @app.get("/docs", include_in_schema=False)
+    def scalar_docs(request: Request):
+        base_url = str(request.base_url).rstrip("/")
+        return get_scalar_api_reference(
+            openapi_url=request.url_for("openapi").path,
+            title=f"{app.title} | Scalar",
+            servers=[{"url": base_url}],
+            scalar_js_url="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.89.0/dist/browser/standalone.js",
+            default_open_all_tags=True,
+            show_developer_tools="never",
+            agent=AgentScalarConfig(disabled=True),
+            hide_open_in_ai_links=True,
+            telemetry=False,
+            overrides={"localization": {"locale": "ru"}},
+        )
+
+    @app.get("/", tags=["Сервис"], summary="Ссылки сервиса", response_model=ServiceInfo)
+    def root():
+        return {
+            "message": "NTA Host Similarity Service",
+            "docs": "/docs",
+            "health": "/health",
+        }
+
+    @app.get(
+        "/health",
+        tags=["Сервис"],
+        summary="Проверить готовность API",
+        responses=UNAVAILABLE,
+    )
+    def health() -> Health:
+        """Источники данных: demo (пример), trained (индекс на диске), custom (загруженные потоки)."""
+        return Health(status="ok", source=ready().stats["source"])
+
+    @app.get(
+        PREFIX + "/stats",
+        tags=["Хосты"],
+        summary="Статистика по кластерам",
+        response_model=ClusterStats,
+        responses=UNAVAILABLE,
+    )
+    def get_stats():
+        return ready().stats
+
+    @app.get(
+        PREFIX + "/analytics",
+        tags=["Хосты"],
+        summary="Сводка и оценка модели",
+        responses=UNAVAILABLE,
+    )
+    def analytics() -> Overview:
+        return ready().summary
+
+    @app.get(
+        PREFIX + "/points",
+        tags=["Хосты"],
+        summary="Хосты для диаграммы",
+        responses=UNAVAILABLE,
+    )
+    def points(
+        cluster: int | None = Query(None, ge=0), limit: int = Query(1500, ge=1, le=5000)
+    ) -> Cloud:
+        """Пример ответа сокращён до двух точек."""
+        return cloud(ready().model, cluster, limit)
+
+    @app.get(
+        PREFIX + "/hosts/{host_id}",
+        tags=["Хосты"],
+        summary="Карточка хоста",
+        responses=MISSING,
+    )
+    def profile(host_id: str) -> Profile:
+        current, host = lookup(host_id)
+        return current.diagnostics.profile(host, current.summary)
+
+    @app.get(
+        PREFIX + "/anomalies",
+        tags=["Хосты"],
+        summary="Нетипичные профили",
+        responses=UNAVAILABLE,
+    )
+    def anomalies(
+        limit: int = Query(100, ge=1, le=500),
+        only_flagged: bool = True,
+        cluster: int | None = Query(None, ge=0),
+    ) -> Anomalies:
+        """Isolation Forest. Чем выше оценка, тем необычнее активность. Пример сокращён до двух хостов."""
+        return ready().diagnostics.anomalies(limit, only_flagged, cluster)
+
+    @app.post(
+        PREFIX + "/find_similar",
+        tags=["Хосты"],
+        summary="Найти похожие хосты",
+        response_model=PredictionResponse,
+        responses=MISSING,
+    )
+    def find_similar(payload: HostRequest, record: bool = True):
+        """Поиск по всем кластерам без исходного хоста. Пример сокращён до одного соседа.
+        Параметр record=false отключает запись в историю."""
+        current, host = lookup(payload.host_id)
+        result = current.model.find_similar_and_explain(host, payload.top_k)
+        if record:
+            app.state.store.record(current.key, result, payload.top_k)
+        return result
+
+    @app.get(
+        PREFIX + "/history",
+        tags=["История"],
+        summary="Последние поиски",
+        responses=UNAVAILABLE,
+    )
+    def history(limit: int = Query(100, ge=1, le=500)) -> list[SearchEntry]:
+        return app.state.store.history(ready().key, limit)
+
+    @app.delete(
+        PREFIX + "/history",
+        tags=["История"],
+        summary="Очистить историю активного набора",
+        responses=UNAVAILABLE,
+    )
+    def clear_history() -> dict[str, int]:
+        current = ready()
+        return {"deleted": app.state.store.clear(current.key)}
+
+    @app.get(
+        PREFIX + "/datasets",
+        tags=["Данные"],
+        summary="Доступные наборы",
+        responses=UNAVAILABLE,
+    )
+    def datasets() -> dict[str, ClusterStats]:
+        ready()
+        return {
+            key: snapshot.stats
+            for key in ("default", "custom")
+            if (snapshot := getattr(app.state, key))
+        }
+
+    @app.post(
+        PREFIX + "/datasets/activate",
+        tags=["Данные"],
+        summary="Переключить набор",
+        response_model=ClusterStats,
+        responses={**UNAVAILABLE, 404: {"model": ApiError}, 409: {"model": ApiError}},
+    )
+    def activate(source: Literal["default", "custom"]):
+        ready()
+        with update_dataset():
+            target = getattr(app.state, source)
+            if target is None:
+                raise HTTPException(404, "Сначала загрузите свои данные.")
+            app.state.store.select(source == "custom")
+            app.state.current = target
+            return target.stats
+
+    @app.post(
+        PREFIX + "/datasets/upload",
+        tags=["Данные"],
+        summary="Загрузить потоки LANL",
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "application/octet-stream": {
+                        "schema": {"type": "string", "format": "binary"}
+                    }
+                },
+            }
+        },
+        response_model=ClusterStats,
+        responses={
+            **UNAVAILABLE,
+            413: {"model": ApiError},
+            415: {"model": ApiError},
+            422: {"model": ApiError},
+            409: {"model": ApiError},
+        },
+    )
+    async def upload(request: Request):
+        """Содержимое CSV/TXT или GZIP в теле запроса. Формат LANL из 9 полей, UTF-8.
+        До 32 МиБ, 96 МиБ после распаковки, 500 000 записей и 20 000 источников.
+        Успешная загрузка заменяет предыдущую пользовательскую выборку для всей установки."""
+        ready()
+        if request.headers.get("content-type", "").split(";")[
+            0
+        ].strip().lower() not in (
+            "application/octet-stream",
+            "text/csv",
+            "application/gzip",
+        ):
+            raise HTTPException(
+                415, "Передайте содержимое файла с типом application/octet-stream."
+            )
+        with update_dataset():
+            payload = bytearray()
+            async for chunk in request.stream():
+                if len(payload) + len(chunk) > MAX_UPLOAD:
+                    raise HTTPException(413, "Допустим файл размером до 32 МиБ.")
+                payload.extend(chunk)
+            candidate, data = await run_in_threadpool(prepare_upload, payload)
+            await run_in_threadpool(app.state.store.select, True, data)
+            app.state.current = app.state.custom = candidate
+            return candidate.stats
+
+    return app
+
+
+app = create_app()
